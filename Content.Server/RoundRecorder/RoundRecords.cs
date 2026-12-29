@@ -119,7 +119,7 @@ public sealed record CrewSample
     public int DeadRevivable { get; set; }
 
     /// <summary>
-    /// Rotten, zombified, destroyed, or otherwise gone for good.
+    /// Rotten, zombified, destroyed, made into a borg or xenoborg, or otherwise gone for good.
     /// </summary>
     public int DeadUnrevivable { get; set; }
 
@@ -167,8 +167,16 @@ public sealed record SiliconSample
 {
     public int Ais { get; set; }
     public int AisSubverted { get; set; }
+
+    /// <summary>
+    /// Laws scrambled by an ion storm, and not subverted by anyone.
+    /// </summary>
+    public int AisIonStormed { get; set; }
     public int Borgs { get; set; }
     public int BorgsSubverted { get; set; }
+
+    /// <inheritdoc cref="AisIonStormed"/>
+    public int BorgsIonStormed { get; set; }
 }
 
 public sealed record StationSample

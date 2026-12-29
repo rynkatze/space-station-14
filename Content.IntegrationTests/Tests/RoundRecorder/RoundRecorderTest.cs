@@ -15,9 +15,15 @@ using Content.Server.RoundRecorder;
 using Content.Server.Zombies;
 using Content.Shared.Administration.Systems;
 using Content.Shared.CCVar;
+using Content.Shared.Emag.Components;
+using Content.Shared.Emag.Systems;
 using Content.Shared.GameTicking;
 using Content.Shared.Mobs;
 using Content.Shared.Mobs.Systems;
+using Content.Shared.Roles;
+using Content.Shared.Roles.Components;
+using Content.Shared.Silicons.Laws;
+using Content.Shared.Silicons.Laws.Components;
 using Content.Shared.Store.Components;
 using Robust.Shared;
 using Robust.Shared.ContentPack;
@@ -49,6 +55,7 @@ public sealed class RoundRecorderTest : GameTest
     [SidedDependency(Side.Server)] private MindSystem _sMind = default!;
     [SidedDependency(Side.Server)] private MobStateSystem _sMobState = default!;
     [SidedDependency(Side.Server)] private RejuvenateSystem _sRejuvenate = default!;
+    [SidedDependency(Side.Server)] private SharedRoleSystem _sRole = default!;
     [SidedDependency(Side.Server)] private RoundEndSystem _sRoundEnd = default!;
     [SidedDependency(Side.Server)] private RoundRecorderSystem _sRecorder = default!;
     [SidedDependency(Side.Server)] private ServerGameTicker _sTicker = default!;
@@ -187,6 +194,10 @@ public sealed class RoundRecorderTest : GameTest
                 Assert.That(sample.Crew.Revivals, Is.EqualTo(1));
                 Assert.That(sample.Threats.Zombies, Is.EqualTo(1));
             }
+
+            // Zombies lose this role when the round restarts, and the game logs an error if their mind has no body by then.
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var mindId, out _));
+            _sRole.MindRemoveRole<ZombieRoleComponent>(mindId);
         });
     }
 
@@ -226,6 +237,64 @@ public sealed class RoundRecorderTest : GameTest
                 Assert.That(sample.Crew.Left, Is.EqualTo(1));
                 Assert.That(sample.Crew.DeadUnrevivable, Is.EqualTo(1));
                 Assert.That(sample.Crew.Deaths, Is.EqualTo(1));
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that crew who are made into a xenoborg stop counting as living crew.")]
+    public async Task TracksCrewMadeIntoXenoborgs()
+    {
+        await StartRound();
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var mindId, out var mind));
+            var xenoborg = SEntMan.SpawnEntity("XenoborgHeavy", SEntMan.GetComponent<TransformComponent>(PlayerBody).Coordinates);
+            _sMind.TransferTo(mindId, xenoborg, mind: mind);
+
+            var sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers));
+                Assert.That(sample.Crew.DeadUnrevivable, Is.EqualTo(1));
+                Assert.That(sample.Silicons.Borgs, Is.Zero);
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that an ion storm isn't mistaken for a borg that was subverted by someone.")]
+    public async Task TracksSubvertedBorgs()
+    {
+        await StartRound();
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var mindId, out var mind));
+            var borg = SEntMan.SpawnEntity("BorgChassisSelectable", SEntMan.GetComponent<TransformComponent>(PlayerBody).Coordinates);
+            _sMind.TransferTo(mindId, borg, mind: mind);
+
+            var ev = new IonStormLawsEvent(new SiliconLawset());
+            SEntMan.EventBus.RaiseLocalEvent(borg, ref ev);
+            Assert.That(SEntMan.GetComponent<SiliconLawProviderComponent>(borg).Subverted);
+
+            var silicons = _sRecorder.TakeSample().Silicons;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(silicons.Borgs, Is.EqualTo(1));
+                Assert.That(silicons.BorgsSubverted, Is.Zero);
+                Assert.That(silicons.BorgsIonStormed, Is.EqualTo(1));
+            }
+
+            SEntMan.EnsureComponent<EmaggedComponent>(borg).EmagType |= EmagType.Interaction;
+            silicons = _sRecorder.TakeSample().Silicons;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(silicons.BorgsSubverted, Is.EqualTo(1));
+                Assert.That(silicons.BorgsIonStormed, Is.Zero);
             }
         });
     }

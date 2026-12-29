@@ -34,7 +34,7 @@ public sealed partial class RoundRecorderSystem : EntitySystem
     /// <summary>
     /// Version of the file layout. Increase this when a field is removed or changes meaning.
     /// </summary>
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
 
     /// <summary>
     /// Name of the record inside a replay's data folder.
@@ -213,6 +213,7 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         _deaths = 0;
         _revivals = 0;
         _countedDead.Clear();
+        _ionStormed.Clear();
 
         if (!_config.GetCVar(CCVars.RoundRecorderEnabled))
             return;

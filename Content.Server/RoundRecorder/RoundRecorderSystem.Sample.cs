@@ -13,6 +13,7 @@ using Content.Shared.Contraband;
 using Content.Shared.Cuffs;
 using Content.Shared.Damage.Components;
 using Content.Shared.Damage.Systems;
+using Content.Shared.Emag.Systems;
 using Content.Shared.Ghost.Components;
 using Content.Shared.Humanoid;
 using Content.Shared.Mind;
@@ -76,6 +77,7 @@ public sealed partial class RoundRecorderSystem
     private const float SingularityStationRange = 10f;
 
     [Dependency] private DamageableSystem _damageable = default!;
+    [Dependency] private EmagSystem _emag = default!;
     [Dependency] private GhostRoleSystem _ghostRole = default!;
     [Dependency] private MobStateSystem _mobState = default!;
     [Dependency] private MobThresholdSystem _mobThreshold = default!;
@@ -114,6 +116,11 @@ public sealed partial class RoundRecorderSystem
     /// Crew minds that <see cref="_deaths"/> already includes, and that haven't been revived since.
     /// </summary>
     private readonly HashSet<EntityUid> _countedDead = new();
+
+    /// <summary>
+    /// AIs and borgs whose laws were scrambled by an ion storm.
+    /// </summary>
+    private readonly HashSet<EntityUid> _ionStormed = new();
 
     /// <summary>
     /// Every item group that a traitor can be told to steal. Built when first needed.
@@ -286,6 +293,10 @@ public sealed partial class RoundRecorderSystem
             return LifeState.Left;
 
         if (mind.Comp.OwnedEntity is not { } body || TerminatingOrDeleted(body))
+            return LifeState.Gone;
+
+        // Crew who were made into a borg or xenoborg keep playing, but no longer as crew.
+        if (HasComp<BorgChassisComponent>(body))
             return LifeState.Gone;
 
         // Zombies move around, but the person is gone. This has to come before the alive check.
@@ -481,6 +492,8 @@ public sealed partial class RoundRecorderSystem
             sample.Ais++;
             if (IsSubverted(uid))
                 sample.AisSubverted++;
+            else if (_ionStormed.Contains(uid))
+                sample.AisIonStormed++;
         }
 
         var borgs = EntityQueryEnumerator<BorgChassisComponent, MindContainerComponent>();
@@ -492,14 +505,28 @@ public sealed partial class RoundRecorderSystem
             sample.Borgs++;
             if (IsSubverted(uid))
                 sample.BorgsSubverted++;
+            else if (_ionStormed.Contains(uid))
+                sample.BorgsIonStormed++;
         }
 
         return sample;
     }
 
+    /// <summary>
+    /// Whether this AI or borg was made to work against the station.
+    /// The game marks ion storms as subversion too, but their laws are random and mostly harmless.
+    /// </summary>
     private bool IsSubverted(EntityUid silicon)
     {
-        return _lawProviderQuery.TryComp(silicon, out var laws) && laws.Subverted;
+        return _lawProviderQuery.TryComp(silicon, out var laws)
+               && laws.Subverted
+               && (!_ionStormed.Contains(silicon) || _emag.CheckFlag(silicon, EmagType.Interaction));
+    }
+
+    [SubscribeLocalEvent]
+    private void OnIonStorm(Entity<IonStormTargetComponent> ent, ref IonStormLawsEvent args)
+    {
+        _ionStormed.Add(ent);
     }
 
     #region Station
