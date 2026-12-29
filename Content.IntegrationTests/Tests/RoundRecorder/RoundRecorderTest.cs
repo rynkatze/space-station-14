@@ -192,6 +192,68 @@ public sealed class RoundRecorderTest : GameTest
 
     [Test]
     [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that a destroyed body counts as a death, but leaving a living one behind doesn't.")]
+    public async Task TracksLostCrew()
+    {
+        await StartRound();
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var mindId, out var mind));
+            var body = PlayerBody;
+            var ghost = SEntMan.SpawnEntity("MobObserver", SEntMan.GetComponent<TransformComponent>(body).Coordinates);
+            _sMind.TransferTo(mindId, ghost, ghostCheckOverride: true, mind: mind);
+
+            var sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Total, Is.EqualTo(DummyPlayers + 1));
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers));
+                Assert.That(sample.Crew.Left, Is.EqualTo(1));
+                Assert.That(sample.Crew.DeadUnrevivable, Is.Zero);
+                Assert.That(sample.Crew.Deaths, Is.Zero);
+            }
+
+            var victim = Server.PlayerMan.Sessions.First(session => session != Pair.Player).AttachedEntity!.Value;
+            SEntMan.DeleteEntity(victim);
+
+            // Taken twice to check that nobody is counted twice.
+            _sRecorder.TakeSample();
+            sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers - 1));
+                Assert.That(sample.Crew.Left, Is.EqualTo(1));
+                Assert.That(sample.Crew.DeadUnrevivable, Is.EqualTo(1));
+                Assert.That(sample.Crew.Deaths, Is.EqualTo(1));
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that a singularity next to the station counts as on it, even with no floor underneath.")]
+    public async Task TracksSingularityOverHole()
+    {
+        await StartRound();
+
+        await Server.WaitAssertion(() =>
+        {
+            var grid = SEntMan.GetComponent<TransformComponent>(PlayerBody).GridUid!.Value;
+            var bounds = SEntMan.System<EntityLookupSystem>().GetWorldAABB(grid);
+            var map = SEntMan.GetComponent<TransformComponent>(grid).MapID;
+            var beside = new MapCoordinates(bounds.TopRight + new Vector2(3, 0), map);
+            var far = new MapCoordinates(bounds.TopRight + new Vector2(200, 0), map);
+            SEntMan.SpawnEntity("Singularity", beside);
+            SEntMan.SpawnEntity("Singularity", far);
+
+            var samples = _sRecorder.TakeSample().Threats.Singularities;
+            Assert.That(samples.Select(sample => sample.OnStation), Is.EquivalentTo(new[] { true, false }));
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
     [Description("Checks that stealth items bought from an uplink are tracked, even with no contraband label.")]
     public async Task TracksAntagItems()
     {

@@ -1,4 +1,5 @@
 using System.Linq;
+using System.Numerics;
 using Content.Server.Atmos.Monitor.Components;
 using Content.Server.Ghost.Roles;
 using Content.Server.Objectives.Components;
@@ -46,6 +47,7 @@ using Content.Shared.Xenoborgs.Components;
 using Content.Shared.Zombies;
 using Robust.Shared.Enums;
 using Robust.Shared.Map;
+using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Prototypes;
@@ -67,6 +69,12 @@ public sealed partial class RoundRecorderSystem
     /// </summary>
     private const float ContainmentRange = 16f;
 
+    /// <summary>
+    /// How close a singularity or tesla has to be to a station to count as being on it.
+    /// They eat the floor under themselves, so they are rarely on the station's grid.
+    /// </summary>
+    private const float SingularityStationRange = 10f;
+
     [Dependency] private DamageableSystem _damageable = default!;
     [Dependency] private GhostRoleSystem _ghostRole = default!;
     [Dependency] private MobStateSystem _mobState = default!;
@@ -74,12 +82,14 @@ public sealed partial class RoundRecorderSystem
     [Dependency] private NpcFactionSystem _faction = default!;
     [Dependency] private SharedCuffableSystem _cuffable = default!;
     [Dependency] private SharedJobSystem _job = default!;
+    [Dependency] private SharedMapSystem _map = default!;
     [Dependency] private SharedMindSystem _mind = default!;
     [Dependency] private SharedObjectivesSystem _objectives = default!;
     [Dependency] private SharedPhysicsSystem _physics = default!;
     [Dependency] private SharedRottingSystem _rotting = default!;
     [Dependency] private SharedTransformSystem _transform = default!;
 
+    [Dependency] private EntityQuery<ApcPowerReceiverComponent> _powerQuery;
     [Dependency] private EntityQuery<ContainmentFieldComponent> _containmentFieldQuery;
     [Dependency] private EntityQuery<ContrabandComponent> _contrabandQuery;
     [Dependency] private EntityQuery<CurrencyComponent> _currencyQuery;
@@ -101,6 +111,11 @@ public sealed partial class RoundRecorderSystem
     private int _revivals;
 
     /// <summary>
+    /// Crew minds that <see cref="_deaths"/> already includes, and that haven't been revived since.
+    /// </summary>
+    private readonly HashSet<EntityUid> _countedDead = new();
+
+    /// <summary>
     /// Every item group that a traitor can be told to steal. Built when first needed.
     /// </summary>
     private HashSet<ProtoId<StealTargetGroupPrototype>>? _objectiveStealGroups;
@@ -119,7 +134,7 @@ public sealed partial class RoundRecorderSystem
         }
 
         var stores = GetStoresByOwner();
-        var crew = new CrewSample { Deaths = _deaths, Revivals = _revivals };
+        var crew = new CrewSample();
         var antags = new List<AntagSample>();
         var carriedByAntags = new HashSet<EntityUid>();
 
@@ -135,6 +150,9 @@ public sealed partial class RoundRecorderSystem
             if (antagRoles.Count > 0)
                 antags.Add(SampleAntag(mind, antagRoles, stations, stores, carriedByAntags));
         }
+
+        crew.Deaths = _deaths;
+        crew.Revivals = _revivals;
 
         return new SampleRecord
         {
@@ -188,6 +206,17 @@ public sealed partial class RoundRecorderSystem
     {
         var body = mind.Comp.OwnedEntity;
         var state = GetLifeState(mind);
+        if (state == LifeState.Left)
+        {
+            crew.Total++;
+            crew.Left++;
+            return;
+        }
+
+        // Bodies that are destroyed outright never change to the dead state, so we only find out here.
+        if (state is LifeState.Dead or LifeState.Gone && _countedDead.Add(mind))
+            _deaths++;
+
         var alive = state is LifeState.Alive or LifeState.Critical;
         var onStation = body != null && IsOnStation(body.Value, stations);
 
@@ -248,10 +277,14 @@ public sealed partial class RoundRecorderSystem
         Critical,
         Dead,
         Gone,
+        Left,
     }
 
     private LifeState GetLifeState(Entity<MindComponent> mind)
     {
+        if (HasLeft(mind))
+            return LifeState.Left;
+
         if (mind.Comp.OwnedEntity is not { } body || TerminatingOrDeleted(body))
             return LifeState.Gone;
 
@@ -267,6 +300,21 @@ public sealed partial class RoundRecorderSystem
         }
 
         return _mobState.IsCritical(body) ? LifeState.Critical : LifeState.Alive;
+    }
+
+    /// <summary>
+    /// Whether the player walked away from a living body, by going into cryosleep or by ghosting.
+    /// </summary>
+    private bool HasLeft(Entity<MindComponent> mind)
+    {
+        if (mind.Comp.OwnedEntity is { } owned && !TerminatingOrDeleted(owned) && !HasComp<GhostComponent>(owned))
+            return false;
+
+        return TryGetEntity(mind.Comp.OriginalOwnedEntity, out var original)
+               && !TerminatingOrDeleted(original)
+               && !_zombieQuery.HasComp(original)
+               && HasComp<MobStateComponent>(original)
+               && !_mobState.IsDead(original.Value);
     }
 
     private bool IsBadlyHurt(EntityUid body)
@@ -475,12 +523,15 @@ public sealed partial class RoundRecorderSystem
         }
 
         var alarms = EntityQueryEnumerator<AirAlarmComponent, TransformComponent>();
-        while (alarms.MoveNext(out _, out var alarm, out var xform))
+        while (alarms.MoveNext(out var uid, out var alarm, out var xform))
         {
             if (!IsOnStation(xform, stations))
                 continue;
 
             sample.AirAlarms++;
+            if (_powerQuery.TryComp(uid, out var power) && !power.Powered)
+                sample.AirAlarmsUnpowered++;
+
             if (alarm.State == AtmosAlarmType.Warning)
                 sample.AirAlarmsWarning++;
             else if (alarm.State == AtmosAlarmType.Danger)
@@ -660,11 +711,18 @@ public sealed partial class RoundRecorderSystem
             }
         }
 
+        var grids = new List<Entity<MapGridComponent>>();
+        _map.FindGridsIntersecting(
+            xform.MapID,
+            Box2.CenteredAround(position, new Vector2(SingularityStationRange * 2)),
+            ref grids);
+
         return new SingularitySample
         {
             Kind = kind,
             Power = power,
-            OnStation = IsOnStation(xform, stations),
+            OnStation = grids.Any(grid => _stationMemberQuery.TryComp(grid, out var member)
+                                          && stations.Contains(member.Station)),
             ContainedSides = sides,
         };
     }

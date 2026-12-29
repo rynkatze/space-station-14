@@ -34,7 +34,7 @@ public sealed partial class RoundRecorderSystem : EntitySystem
     /// <summary>
     /// Version of the file layout. Increase this when a field is removed or changes meaning.
     /// </summary>
-    public const int SchemaVersion = 1;
+    public const int SchemaVersion = 2;
 
     /// <summary>
     /// Name of the record inside a replay's data folder.
@@ -181,9 +181,14 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         }
 
         if (args.NewMobState == MobState.Dead)
-            _deaths++;
-        else if (!_zombieQuery.HasComp(args.Target))
+        {
+            if (_countedDead.Add(mindId))
+                _deaths++;
+        }
+        else if (!_zombieQuery.HasComp(args.Target) && _countedDead.Remove(mindId))
+        {
             _revivals++;
+        }
     }
 
     private void OnReplayStopped(ReplayRecordingStopped args)
@@ -207,6 +212,7 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         RecordPath = null;
         _deaths = 0;
         _revivals = 0;
+        _countedDead.Clear();
 
         if (!_config.GetCVar(CCVars.RoundRecorderEnabled))
             return;

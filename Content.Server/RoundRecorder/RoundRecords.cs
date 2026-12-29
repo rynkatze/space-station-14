@@ -119,15 +119,21 @@ public sealed record CrewSample
     public int DeadRevivable { get; set; }
 
     /// <summary>
-    /// Rotten, zombified, reduced to a brain, or otherwise gone for good.
+    /// Rotten, zombified, destroyed, or otherwise gone for good.
     /// </summary>
     public int DeadUnrevivable { get; set; }
+
+    /// <summary>
+    /// Players who left a living body behind, by going into cryosleep or by ghosting.
+    /// They only count towards <see cref="Total"/>. Many of these may be a sign of a boring round.
+    /// </summary>
+    public int Left { get; set; }
     public int AliveOffStation { get; set; }
     public int DeadOffStation { get; set; }
 
     /// <summary>
     /// Running total of crew deaths this round.
-    /// Misses anyone whose body was destroyed outright without dying first. They still show up as unrevivable.
+    /// Includes bodies that were destroyed outright, as of the next sample.
     /// </summary>
     public int Deaths { get; set; }
 
@@ -170,14 +176,19 @@ public sealed record StationSample
     public string? AlertLevel { get; set; }
 
     /// <summary>
-    /// Air alarms keep their last state when they lose power, so read these together with the power figures.
+    /// Air alarms still standing. Badly damaged areas lose their alarms, so compare this with the first sample.
     /// </summary>
     public int AirAlarms { get; set; }
+
+    /// <summary>
+    /// Unpowered air alarms keep their last state, and are also included in the figures below.
+    /// </summary>
+    public int AirAlarmsUnpowered { get; set; }
     public int AirAlarmsWarning { get; set; }
     public int AirAlarmsDanger { get; set; }
 
     /// <summary>
-    /// Machines that are switched on and need power from an APC.
+    /// Machines that are switched on and need power from an APC. Like air alarms, these can be destroyed.
     /// </summary>
     public int PowerUsers { get; set; }
     public int PowerUsersPowered { get; set; }
@@ -246,6 +257,10 @@ public sealed record SingularitySample
     /// Singularity level, or tesla energy.
     /// </summary>
     public required float Power { get; init; }
+
+    /// <summary>
+    /// Whether it is on the station or right next to it.
+    /// </summary>
     public required bool OnStation { get; init; }
 
     /// <summary>
