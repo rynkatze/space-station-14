@@ -1,0 +1,349 @@
+#nullable enable
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Numerics;
+using System.Text.Json;
+using Content.IntegrationTests.Fixtures;
+using Content.IntegrationTests.Fixtures.Attributes;
+using Content.IntegrationTests.Utility;
+using Content.Server.GameTicking;
+using Content.Server.Mind;
+using Content.Server.RoundEnd;
+using Content.Server.RoundRecorder;
+using Content.Server.Zombies;
+using Content.Shared.Administration.Systems;
+using Content.Shared.CCVar;
+using Content.Shared.GameTicking;
+using Content.Shared.Mobs;
+using Content.Shared.Mobs.Systems;
+using Content.Shared.Store.Components;
+using Robust.Shared;
+using Robust.Shared.ContentPack;
+using Robust.Shared.GameObjects;
+using Robust.Shared.Map;
+using Robust.Shared.Replays;
+using Robust.Shared.Utility;
+
+namespace Content.IntegrationTests.Tests.RoundRecorder;
+
+[TestOf(typeof(RoundRecorderSystem))]
+public sealed class RoundRecorderTest : GameTest
+{
+    private const string TraitorAntag = "Traitor";
+    private const string TraitorRule = "Traitor";
+    private const int DummyPlayers = 5;
+
+    public override PoolSettings PoolSettings => new()
+    {
+        Dirty = true,
+        DummyTicker = false,
+        Connected = true,
+        InLobby = true,
+        Map = PoolManager.TestStation,
+    };
+
+    [SidedDependency(Side.Server)] private IReplayRecordingManager _sReplay = default!;
+    [SidedDependency(Side.Server)] private IResourceManager _sResource = default!;
+    [SidedDependency(Side.Server)] private MindSystem _sMind = default!;
+    [SidedDependency(Side.Server)] private MobStateSystem _sMobState = default!;
+    [SidedDependency(Side.Server)] private RejuvenateSystem _sRejuvenate = default!;
+    [SidedDependency(Side.Server)] private RoundEndSystem _sRoundEnd = default!;
+    [SidedDependency(Side.Server)] private RoundRecorderSystem _sRecorder = default!;
+    [SidedDependency(Side.Server)] private ServerGameTicker _sTicker = default!;
+    [SidedDependency(Side.Server)] private ZombieSystem _sZombie = default!;
+
+    private EntityUid PlayerBody => Pair.Player!.AttachedEntity!.Value;
+
+    [Test]
+    [Description("Checks that nothing is recorded unless a server asks for it.")]
+    public async Task DisabledByDefault()
+    {
+        await StartRound();
+
+        Assert.That(_sRecorder.Recording, Is.False);
+        Assert.That(_sRecorder.RecordPath, Is.Null);
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderInterval), 5f)]
+    [Description("Plays a traitor round from start to end, and checks what ends up in the file.")]
+    public async Task RecordsWholeRound()
+    {
+        await StartRound(traitor: true);
+        Assert.That(_sRecorder.Recording, Is.True);
+        await RunSeconds(6);
+
+        await Server.WaitPost(() => _sRoundEnd.RequestRoundEnd(checkCooldown: false));
+        await RunTicksSync(5);
+        await Server.WaitPost(() => _sRoundEnd.CancelRoundEndCountdown(forceRecall: true));
+        await RunTicksSync(5);
+        await Server.WaitPost(() => _sTicker.EndRound());
+        await RunTicksSync(5);
+        Assert.That(_sRecorder.Recording, Is.False);
+
+        var text = ReadRecord();
+        var lines = Parse(text);
+
+        Assert.That(lines[0].GetProperty("type").GetString(), Is.EqualTo("start"));
+        Assert.That(lines[0].GetProperty("schema").GetInt32(), Is.EqualTo(RoundRecorderSystem.SchemaVersion));
+        Assert.That(lines[0].GetProperty("map").GetString(), Is.EqualTo(PoolManager.TestStation));
+        Assert.That(lines[^1].GetProperty("type").GetString(), Is.EqualTo("end"));
+
+        // One at the start, at least one more after five seconds, and one at the end.
+        var samples = OfType(lines, "sample");
+        Assert.That(samples, Has.Count.GreaterThanOrEqualTo(3));
+
+        // This rule was added in the lobby, before recording began.
+        var ruleStages = OfType(lines, "rule")
+            .Where(line => line.GetProperty("rule").GetString() == TraitorRule)
+            .Select(line => line.GetProperty("stage").GetString());
+        Assert.That(ruleStages, Is.EquivalentTo(new[] { "added", "started" }));
+
+        var evacStages = OfType(lines, "evac").Select(line => line.GetProperty("stage").GetString());
+        Assert.That(evacStages, Is.EqualTo(new[] { "called", "recalled" }));
+
+        var last = samples[^1];
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(last.GetProperty("players").GetProperty("inGame").GetInt32(), Is.EqualTo(DummyPlayers + 1));
+            Assert.That(last.GetProperty("crew").GetProperty("total").GetInt32(), Is.EqualTo(DummyPlayers + 1));
+            Assert.That(last.GetProperty("crew").GetProperty("alive").GetInt32(), Is.EqualTo(DummyPlayers + 1));
+            Assert.That(last.GetProperty("crew").GetProperty("aliveOffStation").GetInt32(), Is.Zero);
+        }
+
+        var antag = last.GetProperty("antags").EnumerateArray().Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(antag.GetProperty("roles")[0].GetString(), Is.EqualTo("MindRoleTraitor"));
+            Assert.That(antag.GetProperty("state").GetString(), Is.EqualTo("alive"));
+            Assert.That(antag.GetProperty("telecrystals").GetSingle(), Is.EqualTo(20));
+            Assert.That(antag.GetProperty("telecrystalsSpent").GetSingle(), Is.Zero);
+            Assert.That(antag.GetProperty("objectives").GetArrayLength(), Is.GreaterThan(0));
+        }
+
+        // Records end up in replays, which may be public.
+        await Server.WaitAssertion(() =>
+        {
+            foreach (var session in Server.PlayerMan.Sessions)
+            {
+                Assert.That(text, Does.Not.Contain(session.Name));
+                Assert.That(text, Does.Not.Contain(session.UserId.ToString()));
+                Assert.That(text, Does.Not.Contain(SEntMan.GetComponent<MetaDataComponent>(session.AttachedEntity!.Value).EntityName));
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that crew are counted properly as they are hurt, killed, revived and zombified.")]
+    public async Task TracksCrewHealth()
+    {
+        await StartRound();
+
+        await Server.WaitAssertion(() =>
+        {
+            var sample = _sRecorder.TakeSample();
+            Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers + 1));
+            Assert.That(sample.Antags, Is.Empty);
+
+            _sMobState.ChangeMobState(PlayerBody, MobState.Critical);
+            sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers + 1));
+                Assert.That(sample.Crew.Critical, Is.EqualTo(1));
+                Assert.That(sample.Crew.Deaths, Is.Zero);
+            }
+
+            _sMobState.ChangeMobState(PlayerBody, MobState.Dead);
+            sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers));
+                Assert.That(sample.Crew.DeadRevivable, Is.EqualTo(1));
+                Assert.That(sample.Crew.DeadUnrevivable, Is.Zero);
+                Assert.That(sample.Crew.Deaths, Is.EqualTo(1));
+                Assert.That(sample.Crew.Revivals, Is.Zero);
+            }
+
+            _sRejuvenate.PerformRejuvenate(PlayerBody);
+            sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers + 1));
+                Assert.That(sample.Crew.DeadRevivable, Is.Zero);
+                Assert.That(sample.Crew.Revivals, Is.EqualTo(1));
+            }
+
+            _sZombie.ZombifyEntity(PlayerBody);
+            sample = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(sample.Crew.Alive, Is.EqualTo(DummyPlayers));
+                Assert.That(sample.Crew.DeadUnrevivable, Is.EqualTo(1));
+                Assert.That(sample.Crew.Revivals, Is.EqualTo(1));
+                Assert.That(sample.Threats.Zombies, Is.EqualTo(1));
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that stealth items bought from an uplink are tracked, even with no contraband label.")]
+    public async Task TracksAntagItems()
+    {
+        await StartRound(traitor: true);
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var mind, out _));
+            var (uplink, store) = FindUplink(mind);
+
+            var before = _sRecorder.TakeSample().Antags.Single();
+            Assert.That(before.BoughtItemsCarried, Is.Zero);
+
+            // Nested inside something else, to check that bags are searched.
+            var container = SEntMan.SpawnEntity("ClothingBackpack", SEntMan.GetComponent<TransformComponent>(PlayerBody).Coordinates);
+            var xform = SEntMan.System<SharedTransformSystem>();
+            var stealthItem = SEntMan.SpawnEntity("AgentIDCard", MapCoordinates.Nullspace);
+            var labelledItem = SEntMan.SpawnEntity("Emag", MapCoordinates.Nullspace);
+            var loose = SEntMan.SpawnEntity("Telecrystal5", MapCoordinates.Nullspace);
+            foreach (var item in new[] { stealthItem, labelledItem, loose })
+            {
+                xform.SetParent(item, container);
+            }
+
+            xform.SetParent(container, PlayerBody);
+            store.BoughtEntities.Add(stealthItem);
+
+            var dropped = SEntMan.SpawnEntity("AgentIDCard", MapCoordinates.Nullspace);
+            store.BoughtEntities.Add(dropped);
+
+            var after = _sRecorder.TakeSample().Antags.Single();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(after.SyndicateItems - before.SyndicateItems, Is.EqualTo(1), "Only the emag has a syndicate label.");
+                Assert.That(after.BoughtItemsCarried, Is.EqualTo(1));
+                Assert.That(after.BoughtItemsElsewhere, Is.EqualTo(1));
+                Assert.That(after.Telecrystals - before.Telecrystals, Is.EqualTo(5), $"Uplink: {SToPrettyString(uplink)}");
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that a singularity inside a containment field can be told apart from a loose one.")]
+    public async Task TracksContainment()
+    {
+        await StartRound();
+        var map = await Pair.CreateTestMap();
+
+        await Server.WaitPost(() => SEntMan.SpawnEntity("Singularity", map.GridCoords));
+        await RunTicksSync(2);
+        await Server.WaitAssertion(() =>
+        {
+            var loose = _sRecorder.TakeSample().Threats.Singularities.Single();
+            Assert.That(loose.Kind, Is.EqualTo("singularity"));
+            Assert.That(loose.ContainedSides, Is.Zero);
+        });
+
+        await Server.WaitPost(() =>
+        {
+            foreach (var offset in new[] { new Vector2(0, 5), new Vector2(5, 0), new Vector2(0, -5), new Vector2(-5, 0) })
+            {
+                SEntMan.SpawnEntity("ContainmentField", map.MapCoords.Offset(offset));
+            }
+        });
+        await RunTicksSync(2);
+        await Server.WaitAssertion(() =>
+        {
+            var contained = _sRecorder.TakeSample().Threats.Singularities.Single();
+            Assert.That(contained.ContainedSides, Is.EqualTo(4));
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.ReplayAutoRecord), true)]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.ReplayAutoRecordName), "round_recorder_test.zip")]
+    [EnsureCVar(Side.Server, typeof(CVars), nameof(CVars.ReplayServerRecordingEnabled), true)]
+    [Description("Checks that the round's replay contains a full copy of the record.")]
+    public async Task CopiesRecordIntoReplay()
+    {
+        await StartRound();
+        Assert.That(_sReplay.IsRecording, Is.True);
+
+        await Server.WaitPost(() => _sTicker.EndRound());
+        await RunTicksSync(5);
+        var text = ReadRecord();
+
+        await Server.WaitPost(() => _sTicker.RestartRound());
+        await RunTicksSync(25);
+        await _sReplay.WaitWriteTasks();
+        Assert.That(_sRecorder.RecordPath, Is.Null);
+
+        var replayPath = new ResPath(Server.CfgMan.GetCVar(CVars.ReplayDirectory)).ToRootedPath() / "round_recorder_test.zip";
+        // Read it all first, because streams from the test's virtual file system don't report their length correctly.
+        using var zip = new ZipArchive(new MemoryStream(_sResource.UserData.ReadAllBytes(replayPath)), ZipArchiveMode.Read);
+        var entry = zip.Entries.Single(entry => entry.Name == RoundRecorderSystem.ReplayFileName);
+        using var reader = new StreamReader(entry.Open());
+        Assert.That(await reader.ReadToEndAsync(), Is.EqualTo(text));
+        Assert.That(Parse(text)[^1].GetProperty("type").GetString(), Is.EqualTo("end"));
+    }
+
+    private async Task StartRound(bool traitor = false)
+    {
+        Assert.That(_sTicker.RunLevel, Is.EqualTo(GameRunLevel.PreRoundLobby));
+        await Server.AddDummySessions(DummyPlayers);
+        await RunTicksSync(5);
+
+        if (traitor)
+            await Pair.SetAntagPreference(TraitorAntag, true);
+
+        await Server.WaitPost(() =>
+        {
+            var rule = traitor ? _sTicker.AddGameRule(TraitorRule) : null;
+            _sTicker.ToggleReadyAll(true);
+            _sTicker.StartRound();
+
+            // Skip the delay before traitors are picked.
+            if (rule != null)
+                _sTicker.StartGameRule(rule.Value!);
+        });
+        await RunTicksSync(10);
+        Assert.That(_sTicker.RunLevel, Is.EqualTo(GameRunLevel.InRound));
+    }
+
+    private (EntityUid Uid, StoreComponent Store) FindUplink(EntityUid mind)
+    {
+        var query = SEntMan.EntityQueryEnumerator<StoreComponent>();
+        while (query.MoveNext(out var uid, out var store))
+        {
+            if (store.AccountOwner == mind)
+                return (uid, store);
+        }
+
+        throw new AssertionException("The traitor has no uplink.");
+    }
+
+    private string ReadRecord()
+    {
+        Assert.That(_sRecorder.RecordPath, Is.Not.Null);
+        return _sResource.UserData.ReadAllText(_sRecorder.RecordPath!.Value);
+    }
+
+    private static List<JsonElement> Parse(string text)
+    {
+        return text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonDocument.Parse(line).RootElement)
+            .ToList();
+    }
+
+    private static List<JsonElement> OfType(List<JsonElement> lines, string type)
+    {
+        return lines.Where(line => line.GetProperty("type").GetString() == type).ToList();
+    }
+}

@@ -219,6 +219,9 @@ namespace Content.Server.RoundEnd
             ActivateCooldown();
             RaiseLocalEvent(RoundEndSystemChangedEvent.Default);
 
+            var calledEv = new EvacShuttleCalledEvent(requester, machine, text, countdownTime);
+            RaiseLocalEvent(ref calledEv);
+
             var shuttle = _shuttle.GetShuttle();
             if (shuttle != null && TryComp<DeviceNetworkComponent>(shuttle, out var net))
             {
@@ -264,6 +267,9 @@ namespace Content.Server.RoundEnd
             ExpectedCountdownEnd = null;
             ActivateCooldown();
             RaiseLocalEvent(RoundEndSystemChangedEvent.Default);
+
+            var recalledEv = new EvacShuttleRecalledEvent(requester, machine);
+            RaiseLocalEvent(ref recalledEv);
 
             // remove active clientside evac shuttle timers by zeroing the target time
             var zero = TimeSpan.Zero;
@@ -389,6 +395,28 @@ namespace Content.Server.RoundEnd
             }
         }
     }
+
+    /// <summary>
+    /// Raised when the evacuation shuttle has been called.
+    /// </summary>
+    /// <param name="Requester">Who called it, if it was a player.</param>
+    /// <param name="Machine">The machine used to call it, if any.</param>
+    /// <param name="Announcement">Localization ID of the announcement that was made.</param>
+    /// <param name="CountdownTime">How long the shuttle will take to arrive.</param>
+    [ByRefEvent]
+    public readonly record struct EvacShuttleCalledEvent(
+        EntityUid? Requester,
+        EntityUid? Machine,
+        LocId Announcement,
+        TimeSpan CountdownTime);
+
+    /// <summary>
+    /// Raised when the evacuation shuttle has been recalled.
+    /// </summary>
+    /// <param name="Requester">Who recalled it, if it was a player.</param>
+    /// <param name="Machine">The machine used to recall it, if any.</param>
+    [ByRefEvent]
+    public readonly record struct EvacShuttleRecalledEvent(EntityUid? Requester, EntityUid? Machine);
 
     public sealed class RoundEndSystemChangedEvent : EntityEventArgs
     {
