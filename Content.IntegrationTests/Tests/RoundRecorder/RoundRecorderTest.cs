@@ -220,10 +220,14 @@ public sealed class RoundRecorderTest : GameTest
         await Server.WaitAssertion(() =>
         {
             Assert.That(_sMind.TryGetMind(PlayerBody, out var traitorMind, out _));
-            var victim = Server.PlayerMan.Sessions.First(session => session != Pair.Player).AttachedEntity!.Value;
+            var others = Server.PlayerMan.Sessions.Where(session => session != Pair.Player).ToList();
+            var victim = others[0].AttachedEntity!.Value;
+            var secondVictim = others[1].AttachedEntity!.Value;
             Assert.That(_sMind.TryGetMind(victim, out var victimMind, out _));
+            Assert.That(_sMind.TryGetMind(secondVictim, out var secondMind, out _));
             var traitorId = SEntMan.GetNetEntity(traitorMind).Id;
             var victimId = SEntMan.GetNetEntity(victimMind).Id;
+            var secondId = SEntMan.GetNetEntity(secondMind).Id;
 
             // Whatever happened as the round started doesn't matter here.
             var before = _sRecorder.TakeSample();
@@ -237,13 +241,17 @@ public sealed class RoundRecorderTest : GameTest
             var gun = SEntMan.SpawnEntity("WeaponLaserCarbine", MapCoordinates.Nullspace);
             SEntMan.System<SharedTransformSystem>().SetParent(gun, PlayerBody);
             Hurt(victim, Blunt, 10, origin: gun);
+            Hurt(secondVictim, Blunt, 7, origin: PlayerBody);
             Hurt(PlayerBody, Blunt, 5, origin: PlayerBody);
 
             var after = _sRecorder.TakeSample();
             using (Assert.EnterMultipleScope())
             {
                 Assert.That(after.Crew.DamageTaken[victimId] - takenBefore, Is.EqualTo(30).Within(0.01));
-                Assert.That(after.Antags.Single().DamageDealt - before.Antags.Single().DamageDealt, Is.EqualTo(30).Within(0.01));
+                Assert.That(before.Antags.Single().DamageDealt, Is.Empty);
+                Assert.That(after.Antags.Single().DamageDealt.Keys, Is.EquivalentTo(new[] { victimId, secondId }));
+                Assert.That(after.Antags.Single().DamageDealt[victimId], Is.EqualTo(30).Within(0.01));
+                Assert.That(after.Antags.Single().DamageDealt[secondId], Is.EqualTo(7).Within(0.01));
                 Assert.That(after.Antags.Single().DamageTaken - before.Antags.Single().DamageTaken, Is.EqualTo(5).Within(0.01));
                 Assert.That(after.Crew.DamageTaken[traitorId], Is.EqualTo(after.Antags.Single().DamageTaken));
             }
@@ -257,7 +265,7 @@ public sealed class RoundRecorderTest : GameTest
             using (Assert.EnterMultipleScope())
             {
                 Assert.That(after.Crew.DamageTaken[victimId] - takenBefore, Is.EqualTo(330).Within(0.01));
-                Assert.That(after.Antags.Single().DamageDealt - before.Antags.Single().DamageDealt, Is.EqualTo(330).Within(0.01));
+                Assert.That(after.Antags.Single().DamageDealt[victimId], Is.EqualTo(330).Within(0.01));
             }
         });
     }

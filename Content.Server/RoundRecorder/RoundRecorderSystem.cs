@@ -215,8 +215,12 @@ public sealed partial class RoundRecorderSystem : EntitySystem
             return;
 
         _damageTaken[victim] = _damageTaken.GetValueOrDefault(victim) + total;
-        if (GetAttacker(args.Origin) is { } attacker && attacker != victim)
-            _damageDealt[attacker] = _damageDealt.GetValueOrDefault(attacker) + total;
+        if (GetAttacker(args.Origin) is not { } attacker || attacker == victim)
+            return;
+
+        var victims = _damageDealt.GetOrNew(attacker);
+        var victimId = GetNetEntity(victim).Id;
+        victims[victimId] = victims.GetValueOrDefault(victimId) + total.Float();
     }
 
     private void OnReplayStopped(ReplayRecordingStopped args)

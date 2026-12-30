@@ -310,10 +310,10 @@ public sealed record AntagSample
     public required float DamageTaken { get; init; }
 
     /// <summary>
-    /// Running total of damage done to other players this round, by hand or with a weapon.
+    /// Running total of damage done to each other player this round, by the victim's mind.
     /// Bombs, fire and poison aren't included, because the game doesn't say who caused them.
     /// </summary>
-    public required float DamageDealt { get; init; }
+    public required SortedDictionary<int, float> DamageDealt { get; init; }
 
     /// <summary>
     /// Telecrystals left to spend, in their uplink or carried loose.

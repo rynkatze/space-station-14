@@ -124,9 +124,10 @@ public sealed partial class RoundRecorderSystem
     private readonly Dictionary<EntityUid, FixedPoint2> _damageTaken = new();
 
     /// <summary>
-    /// Damage that each mind has done to other players this round.
+    /// Damage that each mind has done to each other player this round.
+    /// Victims are stored the way they are written, since their mind may be deleted later.
     /// </summary>
-    private readonly Dictionary<EntityUid, FixedPoint2> _damageDealt = new();
+    private readonly Dictionary<EntityUid, Dictionary<int, float>> _damageDealt = new();
 
     /// <summary>
     /// AIs and borgs whose laws were scrambled by an ion storm.
@@ -452,7 +453,7 @@ public sealed partial class RoundRecorderSystem
             Cuffed = body != null && _cuffable.IsCuffed(body.Value),
             Zombie = _zombieQuery.HasComp(body),
             DamageTaken = _damageTaken.GetValueOrDefault(mind).Float(),
-            DamageDealt = _damageDealt.GetValueOrDefault(mind).Float(),
+            DamageDealt = _damageDealt.TryGetValue(mind, out var victims) ? new(victims) : new(),
             Telecrystals = telecrystals,
             TelecrystalsSpent = spent,
             SyndicateItems = syndicateItems,
@@ -485,7 +486,9 @@ public sealed partial class RoundRecorderSystem
     /// </summary>
     private EntityUid? GetLastMind(EntityUid body)
     {
-        return _mindContainerQuery.CompOrNull(body)?.LastMind;
+        return _mindContainerQuery.CompOrNull(body)?.LastMind is { } mind && !TerminatingOrDeleted(mind)
+            ? mind
+            : null;
     }
 
     /// <summary>
