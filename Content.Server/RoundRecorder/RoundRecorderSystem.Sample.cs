@@ -12,6 +12,7 @@ using Content.Shared.Cargo.Components;
 using Content.Shared.Contraband;
 using Content.Shared.Cuffs;
 using Content.Shared.Damage.Components;
+using Content.Shared.Damage.Prototypes;
 using Content.Shared.Damage.Systems;
 using Content.Shared.Emag.Systems;
 using Content.Shared.FixedPoint;
@@ -53,6 +54,7 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Prototypes;
+using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 
 namespace Content.Server.RoundRecorder;
@@ -65,6 +67,11 @@ public sealed partial class RoundRecorderSystem
     private static readonly ProtoId<DepartmentPrototype> SiliconDepartment = "Silicon";
     private static readonly ProtoId<NpcFactionPrototype> CrewFaction = "NanoTrasen";
     private static readonly ProtoId<ObjectiveIssuerPrototype> SyndicateIssuer = "TheSyndicate";
+
+    /// <summary>
+    /// Damage from fire, poison and other harmful chemicals.
+    /// </summary>
+    private static readonly HashSet<ProtoId<DamageTypePrototype>> FireAndPoison = ["Heat", "Poison", "Caustic"];
 
     /// <summary>
     /// How far to look for a containment field on each side of a singularity or tesla.
@@ -128,6 +135,22 @@ public sealed partial class RoundRecorderSystem
     /// Victims are stored the way they are written, since their mind may be deleted later.
     /// </summary>
     private readonly Dictionary<EntityUid, Dictionary<int, float>> _damageDealt = new();
+
+    /// <summary>
+    /// Like <see cref="_damageDealt"/>, but for damage that was blamed on the nearest antagonist.
+    /// </summary>
+    private readonly Dictionary<EntityUid, Dictionary<int, float>> _damageAssumed = new();
+
+    /// <summary>
+    /// The mind that bought each item from an uplink. Kept after the item is gone, because bombs are deleted
+    /// before their explosion hurts anyone.
+    /// </summary>
+    private readonly Dictionary<EntityUid, EntityUid> _purchasedBy = new();
+
+    /// <summary>
+    /// What exploded near each body last, and when.
+    /// </summary>
+    private readonly Dictionary<EntityUid, (EntityUid? Cause, GameTick Tick)> _explosionHits = new();
 
     /// <summary>
     /// AIs and borgs whose laws were scrambled by an ion storm.
@@ -453,7 +476,8 @@ public sealed partial class RoundRecorderSystem
             Cuffed = body != null && _cuffable.IsCuffed(body.Value),
             Zombie = _zombieQuery.HasComp(body),
             DamageTaken = _damageTaken.GetValueOrDefault(mind).Float(),
-            DamageDealt = _damageDealt.TryGetValue(mind, out var victims) ? new(victims) : new(),
+            DamageDealt = new(_damageDealt.GetValueOrDefault(mind) ?? new()),
+            DamageAssumed = new(_damageAssumed.GetValueOrDefault(mind) ?? new()),
             Telecrystals = telecrystals,
             TelecrystalsSpent = spent,
             SyndicateItems = syndicateItems,
@@ -492,17 +516,50 @@ public sealed partial class RoundRecorderSystem
     }
 
     /// <summary>
-    /// The mind behind some damage. Some guns count themselves as the source, so this also looks at who is holding it.
+    /// The mind of this entity, or of whoever is holding it. Some guns count themselves as the source of their damage.
     /// </summary>
-    private EntityUid? GetAttacker(EntityUid? origin)
+    private EntityUid? GetMindBehind(EntityUid uid)
     {
-        if (origin is not { } uid)
-            return null;
+        while (_xformQuery.TryComp(uid, out var xform))
+        {
+            if (GetLastMind(uid) is { } mind)
+                return mind;
 
-        if (GetLastMind(uid) is { } mind)
-            return mind;
+            uid = xform.ParentUid;
+        }
 
-        return _xformQuery.TryComp(uid, out var xform) ? GetLastMind(xform.ParentUid) : null;
+        return null;
+    }
+
+    /// <summary>
+    /// The living antagonist who is closest to an entity. Gives the entity's own mind if they are one.
+    /// </summary>
+    private EntityUid? GetNearestAntag(EntityUid uid)
+    {
+        var position = _transform.GetMapCoordinates(uid);
+        EntityUid? nearest = null;
+        var nearestDistance = float.PositiveInfinity;
+
+        var minds = EntityQueryEnumerator<MindComponent>();
+        while (minds.MoveNext(out var mindId, out var mind))
+        {
+            if (mind.OwnedEntity is not { } body
+                || !mind.MindRoleContainer.ContainedEntities.Any(role => _mindRoleQuery.CompOrNull(role)?.Antag == true)
+                || GetAntagState((mindId, mind)) is not ("alive" or "critical"))
+            {
+                continue;
+            }
+
+            var other = _transform.GetMapCoordinates(body);
+            var distance = (other.Position - position.Position).LengthSquared();
+            if (other.MapId != position.MapId || distance >= nearestDistance)
+                continue;
+
+            nearest = mindId;
+            nearestDistance = distance;
+        }
+
+        return nearest;
     }
 
     private Dictionary<EntityUid, List<StoreComponent>> GetStoresByOwner()

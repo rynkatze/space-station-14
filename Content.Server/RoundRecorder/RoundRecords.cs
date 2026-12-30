@@ -311,9 +311,15 @@ public sealed record AntagSample
 
     /// <summary>
     /// Running total of damage done to each other player this round, by the victim's mind.
-    /// Bombs, fire and poison aren't included, because the game doesn't say who caused them.
+    /// Includes explosions from anything bought with their uplink, no matter who set them off.
     /// </summary>
     public required SortedDictionary<int, float> DamageDealt { get; init; }
+
+    /// <summary>
+    /// Like <see cref="DamageDealt"/>, but for other explosions, fire and poison. The game doesn't say who caused those,
+    /// so this is a guess that blames the nearest living antagonist at the time.
+    /// </summary>
+    public required SortedDictionary<int, float> DamageAssumed { get; init; }
 
     /// <summary>
     /// Telecrystals left to spend, in their uplink or carried loose.

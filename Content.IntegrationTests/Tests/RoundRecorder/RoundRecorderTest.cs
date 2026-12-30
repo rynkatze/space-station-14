@@ -8,6 +8,7 @@ using System.Text.Json;
 using Content.IntegrationTests.Fixtures;
 using Content.IntegrationTests.Fixtures.Attributes;
 using Content.IntegrationTests.Utility;
+using Content.Server.Explosion.EntitySystems;
 using Content.Server.GameTicking;
 using Content.Server.Mind;
 using Content.Server.RoundEnd;
@@ -28,6 +29,7 @@ using Content.Shared.Roles;
 using Content.Shared.Roles.Components;
 using Content.Shared.Silicons.Laws;
 using Content.Shared.Silicons.Laws.Components;
+using Content.Shared.Store;
 using Content.Shared.Store.Components;
 using Robust.Shared;
 using Robust.Shared.ContentPack;
@@ -47,6 +49,9 @@ public sealed class RoundRecorderTest : GameTest
     private const int DummyPlayers = 5;
 
     private static readonly ProtoId<DamageTypePrototype> Blunt = "Blunt";
+    private static readonly ProtoId<DamageTypePrototype> Heat = "Heat";
+    private static readonly ProtoId<DamageTypePrototype> Poison = "Poison";
+    private static readonly ProtoId<DamageTypePrototype> Asphyxiation = "Asphyxiation";
     private static readonly ProtoId<DamageTypePrototype> Structural = "Structural";
 
     public override PoolSettings PoolSettings => new()
@@ -266,6 +271,124 @@ public sealed class RoundRecorderTest : GameTest
             {
                 Assert.That(after.Crew.DamageTaken[victimId] - takenBefore, Is.EqualTo(330).Within(0.01));
                 Assert.That(after.Antags.Single().DamageDealt[victimId], Is.EqualTo(330).Within(0.01));
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that fire and poison are blamed on the nearest living antagonist.")]
+    public async Task BlamesNearestAntag()
+    {
+        await StartRound(traitor: true);
+
+        await Server.WaitAssertion(() =>
+        {
+            var xform = SEntMan.System<SharedTransformSystem>();
+            var others = Server.PlayerMan.Sessions.Where(session => session != Pair.Player).ToList();
+            var victim = others[0].AttachedEntity!.Value;
+            var thief = others[1].AttachedEntity!.Value;
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var traitorMind, out _));
+            Assert.That(_sMind.TryGetMind(victim, out var victimMind, out _));
+            Assert.That(_sMind.TryGetMind(thief, out var thiefMind, out _));
+            _sRole.MindAddRole(thiefMind, "MindRoleThief", silent: true);
+            var victimId = SEntMan.GetNetEntity(victimMind).Id;
+
+            var start = SEntMan.GetComponent<TransformComponent>(victim).Coordinates;
+            xform.SetCoordinates(PlayerBody, start.Offset(new Vector2(3, 0)));
+            xform.SetCoordinates(thief, start.Offset(new Vector2(1, 0)));
+
+            Hurt(victim, Heat, 10);
+            Hurt(victim, Poison, 5);
+            // Nobody is blamed for suffocating, or for low pressure, which is part heat.
+            Hurt(victim, Asphyxiation, 20);
+            var lowPressure = new DamageSpecifier { DamageDict = { [Blunt] = 5, [Heat] = 1 } };
+            _sDamageable.ChangeDamage(victim, lowPressure, ignoreResistances: true);
+            // The source is known here, and it isn't a player.
+            var spider = SEntMan.SpawnEntity("MobGiantSpiderTarantula", start);
+            Hurt(victim, Poison, 5, origin: spider);
+            Assert.That(GetAntag(thiefMind).DamageAssumed[victimId], Is.EqualTo(15).Within(0.01));
+            Assert.That(GetAntag(traitorMind).DamageAssumed, Is.Empty);
+
+            // An antagonist who is on fire doesn't count as hurting anyone.
+            Hurt(thief, Heat, 10);
+            Assert.That(GetAntag(thiefMind).DamageAssumed, Has.Count.EqualTo(1));
+            Assert.That(GetAntag(traitorMind).DamageAssumed, Is.Empty);
+
+            // The dead can't be blamed, so the next closest is.
+            _sMobState.ChangeMobState(thief, MobState.Dead);
+            Hurt(victim, Heat, 7);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(GetAntag(thiefMind).DamageAssumed[victimId], Is.EqualTo(15).Within(0.01));
+                Assert.That(GetAntag(traitorMind).DamageAssumed[victimId], Is.EqualTo(7).Within(0.01));
+                Assert.That(GetAntag(thiefMind).DamageDealt, Is.Empty);
+                Assert.That(GetAntag(traitorMind).DamageDealt, Is.Empty);
+            }
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that a bomb from an uplink is traced back to its buyer, even if another antagonist is closer.")]
+    public async Task TracesPurchasedBombs()
+    {
+        await StartRound(traitor: true);
+        var map = await Pair.CreateTestMap();
+        var explosion = SEntMan.System<ExplosionSystem>();
+        EntityUid victim = default, traitorMind = default, thiefMind = default, purchased = default;
+        var victimId = 0;
+
+        await Server.WaitAssertion(() =>
+        {
+            var xform = SEntMan.System<SharedTransformSystem>();
+            var others = Server.PlayerMan.Sessions.Where(session => session != Pair.Player).ToList();
+            victim = others[0].AttachedEntity!.Value;
+            var thief = others[1].AttachedEntity!.Value;
+            Assert.That(_sMind.TryGetMind(PlayerBody, out traitorMind, out _));
+            Assert.That(_sMind.TryGetMind(victim, out var victimMind, out _));
+            Assert.That(_sMind.TryGetMind(thief, out thiefMind, out _));
+            _sRole.MindAddRole(thiefMind, "MindRoleThief", silent: true);
+            victimId = SEntMan.GetNetEntity(victimMind).Id;
+
+            // The bombs come inside a bag, so this also checks that bundles are searched.
+            var (uplink, store) = FindUplink(traitorMind);
+            SEntMan.EventBus.RaiseLocalEvent(uplink, new StoreBuyListingMessage("UplinkC4Bundle", null) { Actor = PlayerBody });
+            var bundle = store.BoughtEntities.Single(uid => SEntMan.GetComponent<MetaDataComponent>(uid).EntityPrototype?.ID == "ClothingBackpackDuffelSyndicateC4tBundle");
+            var contents = SEntMan.GetComponent<TransformComponent>(bundle).ChildEnumerator;
+            Assert.That(contents.MoveNext(out purchased));
+
+            xform.SetCoordinates(victim, map.GridCoords);
+            xform.SetCoordinates(thief, map.GridCoords.Offset(new Vector2(30, 0)));
+            xform.SetCoordinates(purchased, map.GridCoords);
+            explosion.TriggerExplosive(purchased, totalIntensity: 5, maxIntensity: 5);
+        });
+        await RunTicksSync(30);
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(SEntMan.Deleted(purchased));
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(GetAntag(traitorMind).DamageDealt.GetValueOrDefault(victimId), Is.GreaterThan(0));
+                Assert.That(GetAntag(traitorMind).DamageAssumed, Is.Empty);
+                Assert.That(GetAntag(thiefMind).DamageAssumed, Is.Empty);
+            }
+
+            _sRejuvenate.PerformRejuvenate(victim);
+            var unknown = SEntMan.SpawnEntity("C4", map.GridCoords);
+            explosion.TriggerExplosive(unknown, totalIntensity: 5, maxIntensity: 5);
+        });
+        var dealt = 0f;
+        await Server.WaitPost(() => dealt = GetAntag(traitorMind).DamageDealt[victimId]);
+        await RunTicksSync(30);
+
+        await Server.WaitAssertion(() =>
+        {
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(GetAntag(traitorMind).DamageDealt[victimId], Is.EqualTo(dealt));
+                Assert.That(GetAntag(thiefMind).DamageAssumed.GetValueOrDefault(victimId), Is.GreaterThan(0));
             }
         });
     }
@@ -521,6 +644,11 @@ public sealed class RoundRecorderTest : GameTest
     {
         var damage = new DamageSpecifier(SProtoMan.Index(type), amount);
         _sDamageable.ChangeDamage(target, damage, ignoreResistances: true, origin: origin, ignoreGlobalModifiers: true);
+    }
+
+    private AntagSample GetAntag(EntityUid mind)
+    {
+        return _sRecorder.TakeSample().Antags.Single(antag => antag.Mind == SEntMan.GetNetEntity(mind).Id);
     }
 
     private (EntityUid Uid, StoreComponent Store) FindUplink(EntityUid mind)

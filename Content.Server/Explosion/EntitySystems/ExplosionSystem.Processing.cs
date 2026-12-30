@@ -401,7 +401,7 @@ public sealed partial class ExplosionSystem
         return damage;
     }
 
-    private void GetEntitiesToDamage(EntityUid uid, DamageSpecifier originalDamage, string prototype)
+    private void GetEntitiesToDamage(EntityUid uid, DamageSpecifier originalDamage, string prototype, EntityUid? cause)
     {
         _toDamage.Clear();
 
@@ -416,7 +416,7 @@ public sealed partial class ExplosionSystem
         {
             var (ent, damage) = _toDamage[i];
             _containedEntities.Clear();
-            var ev = new BeforeExplodeEvent(damage, prototype, _containedEntities);
+            var ev = new BeforeExplodeEvent(damage, prototype, _containedEntities, cause);
             RaiseLocalEvent(ent, ref ev);
 
             if (_containedEntities.Count == 0)
@@ -450,7 +450,7 @@ public sealed partial class ExplosionSystem
     {
         if (originalDamage is not null)
         {
-            GetEntitiesToDamage(uid, originalDamage, id);
+            GetEntitiesToDamage(uid, originalDamage, id, cause);
             foreach (var (entity, damage) in _toDamage)
             {
                 if (!_damageableQuery.TryComp(entity, out var damageable))

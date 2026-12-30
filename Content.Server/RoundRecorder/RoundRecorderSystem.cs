@@ -4,8 +4,10 @@ using System.Text.Json;
 using Content.Server.GameTicking;
 using Content.Server.Maps;
 using Content.Server.RoundEnd;
+using Content.Server.Store.Systems;
 using Content.Shared.CCVar;
 using Content.Shared.Damage.Systems;
+using Content.Shared.Explosion;
 using Content.Shared.FixedPoint;
 using Content.Shared.GameTicking;
 using Content.Shared.GameTicking.Components;
@@ -194,6 +196,42 @@ public sealed partial class RoundRecorderSystem : EntitySystem
     }
 
     /// <summary>
+    /// Remembers who bought each item, so that a bomb can be traced back to them.
+    /// </summary>
+    [SubscribeLocalEvent]
+    private void OnStoreBuyFinished(ref StoreBuyFinishedEvent args)
+    {
+        if (!Recording || !_storeQuery.TryComp(args.StoreUid, out var store))
+            return;
+
+        // Uplinks that don't belong to anyone, like a nuclear operative's, count as belonging to whoever holds them.
+        if ((store.AccountOwner ?? GetMindBehind(args.StoreUid)) is not { } buyer)
+            return;
+
+        foreach (var bought in store.BoughtEntities)
+        {
+            // Only look inside new purchases, because an old bag may be holding someone else's bomb by now.
+            if (TerminatingOrDeleted(bought) || !_purchasedBy.TryAdd(bought, buyer))
+                continue;
+
+            foreach (var item in GetCarried(bought))
+            {
+                _purchasedBy.TryAdd(item, buyer);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Explosion damage doesn't say where it came from, so take note of it just before it's dealt.
+    /// </summary>
+    [SubscribeLocalEvent]
+    private void OnBeforeExplode(Entity<MindContainerComponent> ent, ref BeforeExplodeEvent args)
+    {
+        if (Recording)
+            _explosionHits[ent] = (args.Cause, _timing.CurTick);
+    }
+
+    /// <summary>
     /// Adds up damage as it happens, since a sample would miss anything that was healed in between.
     /// This runs before the damage is applied, so that a killing blow still finds them alive.
     /// </summary>
@@ -204,23 +242,53 @@ public sealed partial class RoundRecorderSystem : EntitySystem
             return;
 
         var total = FixedPoint2.Zero;
+        var fireOrPoison = FixedPoint2.Zero;
         foreach (var (type, amount) in args.Damage.DamageDict)
         {
             // The event includes damage that they are immune to.
-            if (_damageable.CanBeDamagedBy(ent.Owner, type))
-                total += amount;
+            if (!_damageable.CanBeDamagedBy(ent.Owner, type))
+                continue;
+
+            total += amount;
+            if (amount > 0 && FireAndPoison.Contains(type))
+                fireOrPoison += amount;
         }
 
         if (total <= 0)
             return;
 
         _damageTaken[victim] = _damageTaken.GetValueOrDefault(victim) + total;
-        if (GetAttacker(args.Origin) is not { } attacker || attacker == victim)
+
+        if (args.Origin is { } origin)
+        {
+            AddDamageBy(_damageDealt, GetMindBehind(origin), victim, total);
+        }
+        else if (_explosionHits.Remove(ent, out var hit) && hit.Tick == _timing.CurTick)
+        {
+            if (hit.Cause is { } cause && _purchasedBy.TryGetValue(cause, out var buyer))
+                AddDamageBy(_damageDealt, buyer, victim, total);
+            else
+                AddDamageBy(_damageAssumed, GetNearestAntag(ent), victim, total);
+        }
+        // Low pressure burns a little too, so only count damage that is mostly fire or poison.
+        else if (fireOrPoison > 0 && fireOrPoison * 2 >= total)
+        {
+            AddDamageBy(_damageAssumed, GetNearestAntag(ent), victim, FixedPoint2.Min(fireOrPoison, total));
+        }
+    }
+
+    private void AddDamageBy(
+        Dictionary<EntityUid, Dictionary<int, float>> damage,
+        EntityUid? attacker,
+        EntityUid victim,
+        FixedPoint2 amount)
+    {
+        if (attacker == null || attacker == victim)
             return;
 
-        var victims = _damageDealt.GetOrNew(attacker);
+        var victims = damage.GetOrNew(attacker.Value);
         var victimId = GetNetEntity(victim).Id;
-        victims[victimId] = victims.GetValueOrDefault(victimId) + total.Float();
+        victims[victimId] = victims.GetValueOrDefault(victimId) + amount.Float();
     }
 
     private void OnReplayStopped(ReplayRecordingStopped args)
@@ -247,6 +315,9 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         _countedDead.Clear();
         _damageTaken.Clear();
         _damageDealt.Clear();
+        _damageAssumed.Clear();
+        _purchasedBy.Clear();
+        _explosionHits.Clear();
         _ionStormed.Clear();
 
         if (!_config.GetCVar(CCVars.RoundRecorderEnabled))

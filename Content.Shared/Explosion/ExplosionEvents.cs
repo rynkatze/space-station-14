@@ -27,7 +27,7 @@ public record struct GetExplosionResistanceEvent(string ExplosionPrototype) : II
 /// will also receive this event.
 /// </summary>
 [ByRefEvent]
-public record struct BeforeExplodeEvent(DamageSpecifier Damage, string Id, List<EntityUid> Contents)
+public record struct BeforeExplodeEvent(DamageSpecifier Damage, string Id, List<EntityUid> Contents, EntityUid? Cause = null)
 {
     /// <summary>
     /// The damage that will be received by this entity. Note that the entity's explosion resistance has already been
@@ -49,4 +49,9 @@ public record struct BeforeExplodeEvent(DamageSpecifier Damage, string Id, List<
     /// Contained/child entities that should receive recursive explosion damage.
     /// </summary>
     public readonly List<EntityUid> Contents = Contents;
+
+    /// <summary>
+    /// The entity that exploded, if there was one. It has usually been deleted by now.
+    /// </summary>
+    public readonly EntityUid? Cause = Cause;
 }
