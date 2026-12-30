@@ -5,6 +5,8 @@ using Content.Server.GameTicking;
 using Content.Server.Maps;
 using Content.Server.RoundEnd;
 using Content.Shared.CCVar;
+using Content.Shared.Damage.Systems;
+using Content.Shared.FixedPoint;
 using Content.Shared.GameTicking;
 using Content.Shared.GameTicking.Components;
 using Content.Shared.Mind.Components;
@@ -191,6 +193,32 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         }
     }
 
+    /// <summary>
+    /// Adds up damage as it happens, since a sample would miss anything that was healed in between.
+    /// This runs before the damage is applied, so that a killing blow still finds them alive.
+    /// </summary>
+    [SubscribeLocalEvent(before: [typeof(InjurableSystem)])]
+    private void OnDamageDealt(Entity<MindContainerComponent> ent, ref DamageDealtEvent args)
+    {
+        if (!Recording || !args.AnyPositive || GetLastMind(ent) is not { } victim || _mobState.IsDead(ent))
+            return;
+
+        var total = FixedPoint2.Zero;
+        foreach (var (type, amount) in args.Damage.DamageDict)
+        {
+            // The event includes damage that they are immune to.
+            if (_damageable.CanBeDamagedBy(ent.Owner, type))
+                total += amount;
+        }
+
+        if (total <= 0)
+            return;
+
+        _damageTaken[victim] = _damageTaken.GetValueOrDefault(victim) + total;
+        if (GetAttacker(args.Origin) is { } attacker && attacker != victim)
+            _damageDealt[attacker] = _damageDealt.GetValueOrDefault(attacker) + total;
+    }
+
     private void OnReplayStopped(ReplayRecordingStopped args)
     {
         if (RecordPath is not { } path)
@@ -213,6 +241,8 @@ public sealed partial class RoundRecorderSystem : EntitySystem
         _deaths = 0;
         _revivals = 0;
         _countedDead.Clear();
+        _damageTaken.Clear();
+        _damageDealt.Clear();
         _ionStormed.Clear();
 
         if (!_config.GetCVar(CCVars.RoundRecorderEnabled))

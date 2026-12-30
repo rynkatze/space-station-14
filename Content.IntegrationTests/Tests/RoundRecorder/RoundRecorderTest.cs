@@ -15,8 +15,12 @@ using Content.Server.RoundRecorder;
 using Content.Server.Zombies;
 using Content.Shared.Administration.Systems;
 using Content.Shared.CCVar;
+using Content.Shared.Damage;
+using Content.Shared.Damage.Prototypes;
+using Content.Shared.Damage.Systems;
 using Content.Shared.Emag.Components;
 using Content.Shared.Emag.Systems;
+using Content.Shared.FixedPoint;
 using Content.Shared.GameTicking;
 using Content.Shared.Mobs;
 using Content.Shared.Mobs.Systems;
@@ -29,6 +33,7 @@ using Robust.Shared;
 using Robust.Shared.ContentPack;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
+using Robust.Shared.Prototypes;
 using Robust.Shared.Replays;
 using Robust.Shared.Utility;
 
@@ -41,6 +46,9 @@ public sealed class RoundRecorderTest : GameTest
     private const string TraitorRule = "Traitor";
     private const int DummyPlayers = 5;
 
+    private static readonly ProtoId<DamageTypePrototype> Blunt = "Blunt";
+    private static readonly ProtoId<DamageTypePrototype> Structural = "Structural";
+
     public override PoolSettings PoolSettings => new()
     {
         Dirty = true,
@@ -50,6 +58,7 @@ public sealed class RoundRecorderTest : GameTest
         Map = PoolManager.TestStation,
     };
 
+    [SidedDependency(Side.Server)] private DamageableSystem _sDamageable = default!;
     [SidedDependency(Side.Server)] private IReplayRecordingManager _sReplay = default!;
     [SidedDependency(Side.Server)] private IResourceManager _sResource = default!;
     [SidedDependency(Side.Server)] private MindSystem _sMind = default!;
@@ -198,6 +207,58 @@ public sealed class RoundRecorderTest : GameTest
             // Zombies lose this role when the round restarts, and the game logs an error if their mind has no body by then.
             Assert.That(_sMind.TryGetMind(PlayerBody, out var mindId, out _));
             _sRole.MindRemoveRole<ZombieRoleComponent>(mindId);
+        });
+    }
+
+    [Test]
+    [EnsureCVar(Side.Server, typeof(CCVars), nameof(CCVars.RoundRecorderEnabled), true)]
+    [Description("Checks that damage is added up for whoever took it and whoever caused it.")]
+    public async Task TracksDamage()
+    {
+        await StartRound(traitor: true);
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(_sMind.TryGetMind(PlayerBody, out var traitorMind, out _));
+            var victim = Server.PlayerMan.Sessions.First(session => session != Pair.Player).AttachedEntity!.Value;
+            Assert.That(_sMind.TryGetMind(victim, out var victimMind, out _));
+            var traitorId = SEntMan.GetNetEntity(traitorMind).Id;
+            var victimId = SEntMan.GetNetEntity(victimMind).Id;
+
+            // Whatever happened as the round started doesn't matter here.
+            var before = _sRecorder.TakeSample();
+            var takenBefore = before.Crew.DamageTaken.GetValueOrDefault(victimId);
+
+            Hurt(victim, Blunt, 20, origin: PlayerBody);
+            Hurt(victim, Blunt, -20);
+            // Structural damage only affects objects.
+            Hurt(victim, Structural, 50, origin: PlayerBody);
+            // Lasers name the gun as the source, and not who is holding it.
+            var gun = SEntMan.SpawnEntity("WeaponLaserCarbine", MapCoordinates.Nullspace);
+            SEntMan.System<SharedTransformSystem>().SetParent(gun, PlayerBody);
+            Hurt(victim, Blunt, 10, origin: gun);
+            Hurt(PlayerBody, Blunt, 5, origin: PlayerBody);
+
+            var after = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(after.Crew.DamageTaken[victimId] - takenBefore, Is.EqualTo(30).Within(0.01));
+                Assert.That(after.Antags.Single().DamageDealt - before.Antags.Single().DamageDealt, Is.EqualTo(30).Within(0.01));
+                Assert.That(after.Antags.Single().DamageTaken - before.Antags.Single().DamageTaken, Is.EqualTo(5).Within(0.01));
+                Assert.That(after.Crew.DamageTaken[traitorId], Is.EqualTo(after.Antags.Single().DamageTaken));
+            }
+
+            // The killing blow counts, but hitting the body afterwards doesn't.
+            Hurt(victim, Blunt, 300, origin: PlayerBody);
+            Assert.That(_sMobState.IsDead(victim));
+            Hurt(victim, Blunt, 40, origin: PlayerBody);
+
+            after = _sRecorder.TakeSample();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(after.Crew.DamageTaken[victimId] - takenBefore, Is.EqualTo(330).Within(0.01));
+                Assert.That(after.Antags.Single().DamageDealt - before.Antags.Single().DamageDealt, Is.EqualTo(330).Within(0.01));
+            }
         });
     }
 
@@ -446,6 +507,12 @@ public sealed class RoundRecorderTest : GameTest
         });
         await RunTicksSync(10);
         Assert.That(_sTicker.RunLevel, Is.EqualTo(GameRunLevel.InRound));
+    }
+
+    private void Hurt(EntityUid target, ProtoId<DamageTypePrototype> type, FixedPoint2 amount, EntityUid? origin = null)
+    {
+        var damage = new DamageSpecifier(SProtoMan.Index(type), amount);
+        _sDamageable.ChangeDamage(target, damage, ignoreResistances: true, origin: origin, ignoreGlobalModifiers: true);
     }
 
     private (EntityUid Uid, StoreComponent Store) FindUplink(EntityUid mind)

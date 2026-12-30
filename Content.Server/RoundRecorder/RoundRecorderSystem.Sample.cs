@@ -14,6 +14,7 @@ using Content.Shared.Cuffs;
 using Content.Shared.Damage.Components;
 using Content.Shared.Damage.Systems;
 using Content.Shared.Emag.Systems;
+using Content.Shared.FixedPoint;
 using Content.Shared.Ghost.Components;
 using Content.Shared.Humanoid;
 using Content.Shared.Mind;
@@ -116,6 +117,16 @@ public sealed partial class RoundRecorderSystem
     /// Crew minds that <see cref="_deaths"/> already includes, and that haven't been revived since.
     /// </summary>
     private readonly HashSet<EntityUid> _countedDead = new();
+
+    /// <summary>
+    /// Damage that each mind has taken this round, whether or not it was healed.
+    /// </summary>
+    private readonly Dictionary<EntityUid, FixedPoint2> _damageTaken = new();
+
+    /// <summary>
+    /// Damage that each mind has done to other players this round.
+    /// </summary>
+    private readonly Dictionary<EntityUid, FixedPoint2> _damageDealt = new();
 
     /// <summary>
     /// AIs and borgs whose laws were scrambled by an ion storm.
@@ -246,6 +257,9 @@ public sealed partial class RoundRecorderSystem
                 crew.DeadUnrevivable++;
                 break;
         }
+
+        if (state != LifeState.Gone && _damageTaken.TryGetValue(mind, out var damage))
+            crew.DamageTaken.Add(GetNetEntity(mind).Id, damage.Float());
 
         if (alive && !onStation)
             crew.AliveOffStation++;
@@ -437,6 +451,8 @@ public sealed partial class RoundRecorderSystem
             OnStation = body != null && IsOnStation(body.Value, stations),
             Cuffed = body != null && _cuffable.IsCuffed(body.Value),
             Zombie = _zombieQuery.HasComp(body),
+            DamageTaken = _damageTaken.GetValueOrDefault(mind).Float(),
+            DamageDealt = _damageDealt.GetValueOrDefault(mind).Float(),
             Telecrystals = telecrystals,
             TelecrystalsSpent = spent,
             SyndicateItems = syndicateItems,
@@ -462,6 +478,28 @@ public sealed partial class RoundRecorderSystem
         }
 
         return GetLifeState(mind) == LifeState.Dead ? "dead" : "gone";
+    }
+
+    /// <summary>
+    /// The mind that is in this body, or that was last in it.
+    /// </summary>
+    private EntityUid? GetLastMind(EntityUid body)
+    {
+        return _mindContainerQuery.CompOrNull(body)?.LastMind;
+    }
+
+    /// <summary>
+    /// The mind behind some damage. Some guns count themselves as the source, so this also looks at who is holding it.
+    /// </summary>
+    private EntityUid? GetAttacker(EntityUid? origin)
+    {
+        if (origin is not { } uid)
+            return null;
+
+        if (GetLastMind(uid) is { } mind)
+            return mind;
+
+        return _xformQuery.TryComp(uid, out var xform) ? GetLastMind(xform.ParentUid) : null;
     }
 
     private Dictionary<EntityUid, List<StoreComponent>> GetStoresByOwner()

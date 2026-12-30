@@ -149,6 +149,12 @@ public sealed record CrewSample
     public int ArmedSecurity { get; set; }
 
     /// <summary>
+    /// Running total of damage taken this round, by mind. Healing doesn't lower it, so compare two samples to see who
+    /// was hurt between them. Leaves out crew who were never hurt, have left or can't be revived.
+    /// </summary>
+    public SortedDictionary<int, float> DamageTaken { get; } = new();
+
+    /// <summary>
     /// Crew by primary department.
     /// </summary>
     public SortedDictionary<string, DepartmentSample> Departments { get; } = new();
@@ -297,6 +303,17 @@ public sealed record AntagSample
     public required bool OnStation { get; init; }
     public required bool Cuffed { get; init; }
     public required bool Zombie { get; init; }
+
+    /// <summary>
+    /// Running total of damage taken this round. Healing doesn't lower it.
+    /// </summary>
+    public required float DamageTaken { get; init; }
+
+    /// <summary>
+    /// Running total of damage done to other players this round, by hand or with a weapon.
+    /// Bombs, fire and poison aren't included, because the game doesn't say who caused them.
+    /// </summary>
+    public required float DamageDealt { get; init; }
 
     /// <summary>
     /// Telecrystals left to spend, in their uplink or carried loose.
