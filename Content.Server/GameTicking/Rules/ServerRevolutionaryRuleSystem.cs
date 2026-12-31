@@ -1,5 +1,6 @@
 using System.Linq;
 using Content.Server.Administration.Logs;
+using Content.Server.Bed.Cryostorage;
 using Content.Server.EUI;
 using Content.Server.Mind;
 using Content.Server.Popups;
@@ -40,6 +41,7 @@ namespace Content.Server.GameTicking.Rules;
 public sealed partial class ServerRevolutionaryRuleSystem : RevolutionaryRuleSystem
 {
     [Dependency] private AntagSelectionSystem _antag = default!;
+    [Dependency] private CryostorageSystem _cryostorage = default!;
     [Dependency] private EmergencyShuttleSystem _emergencyShuttle = default!;
     [Dependency] private EuiManager _euiMan = default!;
     [Dependency] private IAdminLogManager _adminLogManager = default!;
@@ -65,7 +67,7 @@ public sealed partial class ServerRevolutionaryRuleSystem : RevolutionaryRuleSys
 
         SubscribeLocalEvent<HeadRevolutionaryComponent, AfterFlashedEvent>(OnPostFlash);
         SubscribeLocalEvent<HeadRevolutionaryComponent, MobStateChangedEvent>(OnHeadRevMobStateChanged);
-
+        SubscribeLocalEvent<HeadRevolutionaryComponent, EntParentChangedMessage>(OnHeadRevParentChanged);
     }
 
     protected override void Started(Entity<RevolutionaryRuleComponent, GameRuleComponent> entity, ref GameRuleStartedEvent args)
@@ -203,8 +205,15 @@ public sealed partial class ServerRevolutionaryRuleSystem : RevolutionaryRuleSys
             CheckRevsLose();
     }
 
+    private void OnHeadRevParentChanged(EntityUid uid, HeadRevolutionaryComponent comp, ref EntParentChangedMessage ev)
+    {
+        // Entering cryostorage doesn't change their mob state.
+        if (_cryostorage.IsInPausedMap(uid))
+            CheckRevsLose();
+    }
+
     /// <summary>
-    /// Checks if all the Head Revs are dead and if so will deconvert all regular revs.
+    /// Checks if all the Head Revs are dead or in cryostorage and if so will deconvert all regular revs.
     /// </summary>
     private bool CheckRevsLose()
     {
@@ -214,10 +223,14 @@ public sealed partial class ServerRevolutionaryRuleSystem : RevolutionaryRuleSys
         var headRevs = AllEntityQuery<HeadRevolutionaryComponent, MobStateComponent>();
         while (headRevs.MoveNext(out var uid, out _, out _))
         {
+            // They left the round, so they can't lead the revolution anymore.
+            if (_cryostorage.IsInPausedMap(uid))
+                continue;
+
             headRevList.Add(uid);
         }
 
-        // If no Head Revs are alive all normal Revs will lose their Rev status and rejoin Nanotrasen
+        // If no Head Revs are left alive all normal Revs will lose their Rev status and rejoin Nanotrasen
         // Cuffing Head Revs is not enough - they must be killed.
         if (IsGroupDetainedOrDead(headRevList, false, false, false))
         {
